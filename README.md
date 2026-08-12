@@ -91,5 +91,16 @@ Configura el **asunto** y el **mensaje** del correo que recibirá el alumno al u
 
 ## Changelog
 
+- **1.2.0** — El menú de plantillas ahora se llena automáticamente con las plantillas reales del Certificate Builder (detector automático de post type en Ajustes), en vez de tener que copiar IDs a mano.
 - **1.1.0** — Selector de plantilla (predeterminada/personalizada), envío del certificado por correo al alumno, README.
 - **1.0.0** — Versión inicial: descarga de certificado en PDF por curso/alumno.
+
+## Cómo funciona el menú de plantillas (v1.2.0+)
+
+TutorLMS no documenta públicamente el nombre exacto del "post type" donde el Certificate Builder guarda tus plantillas (puede variar según versión). Por eso, en vez de asumirlo, el plugin trae un **detector**:
+
+1. Ve a **Certificados PDF → Ajustes**. En la parte de arriba verás una tabla con los post types de tu base de datos que contienen "certificat" en el nombre, junto con cuántos registros tiene cada uno.
+2. Identifica cuál corresponde a tus plantillas (normalmente el que tenga el número de certificados que tú has creado) y pégalo en el campo **"Post type de certificados"**.
+3. Guarda los ajustes. Vuelve a la página principal del plugin — el menú **Plantilla** ya mostrará los nombres reales de tus certificados (predeterminados y personalizados) tal como aparecen en el Certificate Builder.
+
+Si alguna plantilla predeterminada no aparece en la lista automática (porque no vive como post en la base de datos), puedes seguir agregándola a mano en el campo **"Plantillas adicionales"** de Ajustes, formato `ID|Nombre`.

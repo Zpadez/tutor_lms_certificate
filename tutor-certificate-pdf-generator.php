@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Tutor Certificate PDF Generator (Admin)
  * Description: Genera el certificado real de TutorLMS (plantillas predeterminadas o personalizadas del Certificate Builder) como PDF server-side con dompdf, desde el administrador de WordPress. Permite descargarlo o enviarlo por correo al alumno.
- * Version: 1.1.0
+ * Version: 1.2.0
  * Author: Tony
  * Text Domain: tutor-cert-pdf
  *
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Seguridad: no acceso directo.
 }
 
-define( 'TCP_PDF_VERSION', '1.1.0' );
+define( 'TCP_PDF_VERSION', '1.2.0' );
 define( 'TCP_PDF_DIR', plugin_dir_path( __FILE__ ) );
 define( 'TCP_PDF_OPTION_KEY', 'tcp_pdf_settings' );
 
@@ -56,24 +56,23 @@ add_action( 'admin_menu', function () {
 
 function tcp_pdf_get_settings() {
     $defaults = array(
-        'url_template'        => '',
-        'css_selector'        => '#tutor-certificate, .tutor-certificate, .tutor-certificate-template, .tutor-certificate-wrapper',
-        'paper_size'          => 'A4',
-        'orientation'         => 'landscape',
-        'available_templates' => '',
-        'email_subject'       => 'Tu certificado — {course_title}',
-        'email_body'          => 'Hola {student_name},\n\n¡Felicidades por completar el curso "{course_title}"! Adjunto encontrarás tu certificado en PDF.\n\nSaludos.',
+        'url_template'          => '',
+        'css_selector'          => '#tutor-certificate, .tutor-certificate, .tutor-certificate-template, .tutor-certificate-wrapper',
+        'paper_size'            => 'A4',
+        'orientation'           => 'landscape',
+        'post_type_certificates'=> 'tutor_certificate', // valor por defecto; confírmalo con el detector en Ajustes
+        'available_templates'   => '', // plantillas adicionales/predeterminadas que no viven como post (ID|Nombre)
+        'email_subject'         => 'Tu certificado — {course_title}',
+        'email_body'            => 'Hola {student_name},\n\n¡Felicidades por completar el curso "{course_title}"! Adjunto encontrarás tu certificado en PDF.\n\nSaludos.',
     );
     return wp_parse_args( get_option( TCP_PDF_OPTION_KEY, array() ), $defaults );
 }
 
 /**
  * Convierte el textarea "ID|Nombre" (una línea por plantilla) en un array
- * asociativo. Estos IDs son los de los posts de plantillas del Certificate
- * Builder (predeterminadas y personalizadas). Para encontrarlos: entra a
- * Tutor LMS Pro > Settings > Certificate > All Certificates, abre cada
- * plantilla en el editor y copia el ID que aparece en la URL
- * (?post=123&action=edit -> ID es 123).
+ * asociativo. Útil para plantillas que no aparecen como post en la base de
+ * datos (por ejemplo algunas predeterminadas empaquetadas dentro del propio
+ * plugin de TutorLMS).
  */
 function tcp_pdf_parse_templates( $raw ) {
     $templates = array();
@@ -87,31 +86,127 @@ function tcp_pdf_parse_templates( $raw ) {
     return $templates;
 }
 
+/**
+ * Busca en wp_posts qué post types existentes parecen ser de certificados
+ * (coinciden con "certificat" en el nombre), junto con cuántos registros
+ * tiene cada uno. Esto es solo un DIAGNÓSTICO para que confirmes en Ajustes
+ * cuál es el post type real que usa el Certificate Builder en tu instalación
+ * — TutorLMS no documenta públicamente ese nombre y puede variar según
+ * versión, así que no lo asumimos a ciegas.
+ */
+function tcp_pdf_detect_certificate_post_types() {
+    global $wpdb;
+    $results = $wpdb->get_results(
+        "SELECT post_type, COUNT(*) as total FROM {$wpdb->posts}
+         WHERE post_type LIKE '%certificat%'
+         GROUP BY post_type
+         ORDER BY total DESC"
+    );
+    return $results ? $results : array();
+}
+
+/**
+ * Trae las plantillas reales del Certificate Builder consultando el post
+ * type configurado en Ajustes. Devuelve un array [ID => Nombre].
+ */
+function tcp_pdf_get_builder_templates() {
+    $settings = tcp_pdf_get_settings();
+    $post_type = trim( $settings['post_type_certificates'] );
+    if ( empty( $post_type ) || ! post_type_exists( $post_type ) ) {
+        return array();
+    }
+
+    $posts = get_posts( array(
+        'post_type'      => $post_type,
+        'post_status'    => 'any',
+        'posts_per_page' => -1,
+        'orderby'        => 'title',
+        'order'          => 'ASC',
+    ) );
+
+    $templates = array();
+    foreach ( $posts as $p ) {
+        $label = $p->post_title !== '' ? $p->post_title : ( 'Plantilla #' . $p->ID );
+        $templates[ $p->ID ] = $label;
+    }
+    return $templates;
+}
+
+/**
+ * Combina las plantillas detectadas automáticamente (Certificate Builder)
+ * con las agregadas manualmente en Ajustes (para predeterminadas u otros
+ * casos que no vivan como post).
+ */
+function tcp_pdf_get_all_templates() {
+    $settings = tcp_pdf_get_settings();
+    $auto   = tcp_pdf_get_builder_templates();
+    $manual = tcp_pdf_parse_templates( $settings['available_templates'] );
+    return $auto + $manual; // los automáticos tienen prioridad si hay IDs repetidos
+}
+
 function tcp_pdf_render_settings_page() {
     if ( ! current_user_can( 'manage_options' ) ) return;
 
     if ( isset( $_POST['tcp_pdf_save_settings'] ) && check_admin_referer( 'tcp_pdf_settings_nonce' ) ) {
         $settings = array(
-            'url_template'        => esc_url_raw( trim( $_POST['url_template'] ) ),
-            'css_selector'        => sanitize_text_field( $_POST['css_selector'] ),
-            'paper_size'          => sanitize_text_field( $_POST['paper_size'] ),
-            'orientation'         => sanitize_text_field( $_POST['orientation'] ),
-            'available_templates' => sanitize_textarea_field( $_POST['available_templates'] ),
-            'email_subject'       => sanitize_text_field( $_POST['email_subject'] ),
-            'email_body'          => sanitize_textarea_field( $_POST['email_body'] ),
+            'url_template'           => esc_url_raw( trim( $_POST['url_template'] ) ),
+            'css_selector'           => sanitize_text_field( $_POST['css_selector'] ),
+            'paper_size'             => sanitize_text_field( $_POST['paper_size'] ),
+            'orientation'            => sanitize_text_field( $_POST['orientation'] ),
+            'post_type_certificates' => sanitize_key( $_POST['post_type_certificates'] ),
+            'available_templates'    => sanitize_textarea_field( $_POST['available_templates'] ),
+            'email_subject'          => sanitize_text_field( $_POST['email_subject'] ),
+            'email_body'             => sanitize_textarea_field( $_POST['email_body'] ),
         );
         update_option( TCP_PDF_OPTION_KEY, $settings );
         echo '<div class="updated"><p>Ajustes guardados.</p></div>';
     }
 
     $s = tcp_pdf_get_settings();
+    $detected = tcp_pdf_detect_certificate_post_types();
     ?>
     <div class="wrap">
         <h1>Ajustes — Certificados PDF</h1>
+
+        <h2 class="title">1. Confirma de dónde vienen tus plantillas</h2>
+        <?php if ( empty( $detected ) ) : ?>
+            <div class="notice notice-warning inline"><p>
+                No se encontró ningún post type que contenga "certificat" en tu base de datos.
+                Es posible que el Certificate Builder no esté activo, o que guarde las plantillas con otro nombre.
+                Puedes seguir usando el campo "Plantillas adicionales" más abajo para agregarlas a mano.
+            </p></div>
+        <?php else : ?>
+            <table class="widefat striped" style="max-width:600px;">
+                <thead><tr><th>Post type encontrado</th><th>Cantidad de plantillas</th></tr></thead>
+                <tbody>
+                <?php foreach ( $detected as $row ) : ?>
+                    <tr>
+                        <td><code><?php echo esc_html( $row->post_type ); ?></code></td>
+                        <td><?php echo intval( $row->total ); ?></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+            <p class="description">
+                Copia el post type que tenga tus plantillas (normalmente el que tenga el número correcto de
+                certificados que has creado) y pégalo en el campo "Post type de certificados" abajo. Guarda los
+                ajustes y ve a la página principal del plugin — el menú de plantillas se llenará automáticamente
+                con los nombres reales de tu Certificate Builder.
+            </p>
+        <?php endif; ?>
+
         <form method="post">
             <?php wp_nonce_field( 'tcp_pdf_settings_nonce' ); ?>
-            <h2 class="title">Origen del certificado</h2>
+            <h2 class="title">2. Origen del certificado</h2>
             <table class="form-table">
+                <tr>
+                    <th><label for="post_type_certificates">Post type de certificados</label></th>
+                    <td>
+                        <input type="text" name="post_type_certificates" id="post_type_certificates" class="regular-text code"
+                               value="<?php echo esc_attr( $s['post_type_certificates'] ); ?>" />
+                        <p class="description">El post type detectado arriba que corresponde a tus plantillas del Certificate Builder.</p>
+                    </td>
+                </tr>
                 <tr>
                     <th><label for="url_template">Plantilla de URL del certificado</label></th>
                     <td>
@@ -135,15 +230,15 @@ function tcp_pdf_render_settings_page() {
                     </td>
                 </tr>
                 <tr>
-                    <th><label for="available_templates">Plantillas disponibles (Certificate Builder)</label></th>
+                    <th><label for="available_templates">Plantillas adicionales (manual)</label></th>
                     <td>
-                        <textarea name="available_templates" id="available_templates" rows="6" class="large-text code"
-                                  placeholder="101|Predeterminada — Clásica&#10;102|Predeterminada — Moderna&#10;245|Personalizada — Enfoca2 Studios"><?php echo esc_textarea( $s['available_templates'] ); ?></textarea>
+                        <textarea name="available_templates" id="available_templates" rows="4" class="large-text code"
+                                  placeholder="101|Predeterminada — Clásica&#10;102|Predeterminada — Moderna"><?php echo esc_textarea( $s['available_templates'] ); ?></textarea>
                         <p class="description">
-                            Una plantilla por línea, formato <code>ID|Nombre a mostrar</code>. Incluye tanto las predeterminadas de TutorLMS
-                            como las personalizadas que hayas creado en el Certificate Builder. Para obtener el ID de cada una: ve a
-                            <strong>Tutor LMS Pro → Settings → Certificate → All Certificates</strong>, abre la plantilla en el editor y
-                            copia el número que aparece en la URL del navegador (<code>post=123</code> → ID es <code>123</code>).
+                            Opcional. Una plantilla por línea, formato <code>ID|Nombre a mostrar</code>. Úsalo solo para plantillas que
+                            <strong>no</strong> aparezcan automáticamente en el menú (por ejemplo, algunas predeterminadas empaquetadas
+                            dentro del propio TutorLMS que no viven como post en tu base de datos). Las personalizadas del Certificate
+                            Builder normalmente ya se detectan solas una vez que confirmas el "post type" arriba.
                         </p>
                     </td>
                 </tr>
@@ -218,7 +313,7 @@ function tcp_pdf_render_generator_page() {
         return;
     }
 
-    $templates = tcp_pdf_parse_templates( $settings['available_templates'] );
+    $templates = tcp_pdf_get_all_templates();
 
     $courses = get_posts( array(
         'post_type'      => 'courses',
@@ -250,7 +345,7 @@ function tcp_pdf_render_generator_page() {
                             <?php endforeach; ?>
                         </select>
                         <?php if ( empty( $templates ) ) : ?>
-                            <p class="description">Aún no has cargado tu lista de plantillas. Ve a <strong>Ajustes</strong> para agregarlas.</p>
+                            <p class="description">No se detectaron plantillas todavía. Ve a <strong>Ajustes</strong> y confirma el "post type de certificados" con el detector automático.</p>
                         <?php endif; ?>
                     </td>
                 </tr>
