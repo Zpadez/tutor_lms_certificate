@@ -1,0 +1,537 @@
+<?php
+/**
+ * Plugin Name: Tutor Certificate PDF Generator (Admin)
+ * Description: Genera el certificado real de TutorLMS (plantillas predeterminadas o personalizadas del Certificate Builder) como PDF server-side con dompdf, desde el administrador de WordPress. Permite descargarlo o enviarlo por correo al alumno.
+ * Version: 1.1.0
+ * Author: Tony
+ * Text Domain: tutor-cert-pdf
+ *
+ * REQUIERE: dompdf instalado vía Composer dentro de esta carpeta del plugin.
+ *   cd wp-content/plugins/tutor-certificate-pdf-generator
+ *   composer require dompdf/dompdf
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+    exit; // Seguridad: no acceso directo.
+}
+
+define( 'TCP_PDF_VERSION', '1.1.0' );
+define( 'TCP_PDF_DIR', plugin_dir_path( __FILE__ ) );
+define( 'TCP_PDF_OPTION_KEY', 'tcp_pdf_settings' );
+
+/**
+ * Autoload de dompdf (instalado vía composer).
+ */
+add_action( 'plugins_loaded', function () {
+    $autoload = TCP_PDF_DIR . 'vendor/autoload.php';
+    if ( file_exists( $autoload ) ) {
+        require_once $autoload;
+    }
+} );
+
+/**
+ * =========================================================================
+ * 1) PANTALLA DE AJUSTES
+ * =========================================================================
+ */
+add_action( 'admin_menu', function () {
+    add_menu_page(
+        'Certificados PDF',
+        'Certificados PDF',
+        'manage_options',
+        'tcp-pdf-generator',
+        'tcp_pdf_render_generator_page',
+        'dashicons-awards',
+        58
+    );
+    add_submenu_page(
+        'tcp-pdf-generator',
+        'Ajustes de Certificados PDF',
+        'Ajustes',
+        'manage_options',
+        'tcp-pdf-settings',
+        'tcp_pdf_render_settings_page'
+    );
+} );
+
+function tcp_pdf_get_settings() {
+    $defaults = array(
+        'url_template'        => '',
+        'css_selector'        => '#tutor-certificate, .tutor-certificate, .tutor-certificate-template, .tutor-certificate-wrapper',
+        'paper_size'          => 'A4',
+        'orientation'         => 'landscape',
+        'available_templates' => '',
+        'email_subject'       => 'Tu certificado — {course_title}',
+        'email_body'          => 'Hola {student_name},\n\n¡Felicidades por completar el curso "{course_title}"! Adjunto encontrarás tu certificado en PDF.\n\nSaludos.',
+    );
+    return wp_parse_args( get_option( TCP_PDF_OPTION_KEY, array() ), $defaults );
+}
+
+/**
+ * Convierte el textarea "ID|Nombre" (una línea por plantilla) en un array
+ * asociativo. Estos IDs son los de los posts de plantillas del Certificate
+ * Builder (predeterminadas y personalizadas). Para encontrarlos: entra a
+ * Tutor LMS Pro > Settings > Certificate > All Certificates, abre cada
+ * plantilla en el editor y copia el ID que aparece en la URL
+ * (?post=123&action=edit -> ID es 123).
+ */
+function tcp_pdf_parse_templates( $raw ) {
+    $templates = array();
+    $lines = array_filter( array_map( 'trim', explode( "\n", (string) $raw ) ) );
+    foreach ( $lines as $line ) {
+        $parts = array_map( 'trim', explode( '|', $line, 2 ) );
+        if ( count( $parts ) === 2 && $parts[0] !== '' ) {
+            $templates[ $parts[0] ] = $parts[1];
+        }
+    }
+    return $templates;
+}
+
+function tcp_pdf_render_settings_page() {
+    if ( ! current_user_can( 'manage_options' ) ) return;
+
+    if ( isset( $_POST['tcp_pdf_save_settings'] ) && check_admin_referer( 'tcp_pdf_settings_nonce' ) ) {
+        $settings = array(
+            'url_template'        => esc_url_raw( trim( $_POST['url_template'] ) ),
+            'css_selector'        => sanitize_text_field( $_POST['css_selector'] ),
+            'paper_size'          => sanitize_text_field( $_POST['paper_size'] ),
+            'orientation'         => sanitize_text_field( $_POST['orientation'] ),
+            'available_templates' => sanitize_textarea_field( $_POST['available_templates'] ),
+            'email_subject'       => sanitize_text_field( $_POST['email_subject'] ),
+            'email_body'          => sanitize_textarea_field( $_POST['email_body'] ),
+        );
+        update_option( TCP_PDF_OPTION_KEY, $settings );
+        echo '<div class="updated"><p>Ajustes guardados.</p></div>';
+    }
+
+    $s = tcp_pdf_get_settings();
+    ?>
+    <div class="wrap">
+        <h1>Ajustes — Certificados PDF</h1>
+        <form method="post">
+            <?php wp_nonce_field( 'tcp_pdf_settings_nonce' ); ?>
+            <h2 class="title">Origen del certificado</h2>
+            <table class="form-table">
+                <tr>
+                    <th><label for="url_template">Plantilla de URL del certificado</label></th>
+                    <td>
+                        <input type="text" name="url_template" id="url_template" class="large-text code"
+                               value="<?php echo esc_attr( $s['url_template'] ); ?>"
+                               placeholder="https://tusitio.com/certificate/{course_id}/?user_id={user_id}&template_id={template_id}" />
+                        <p class="description">
+                            Copia la URL real del certificado desde el navegador y reemplaza el ID del curso por <code>{course_id}</code>
+                            y el del alumno por <code>{user_id}</code>. Si tu instalación permite forzar una plantilla específica por
+                            parámetro de URL, agrega también <code>{template_id}</code>; si no lo soporta, déjalo fuera y el generador
+                            usará automáticamente la plantilla ya asignada al curso.
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="css_selector">Selector CSS del certificado</label></th>
+                    <td>
+                        <input type="text" name="css_selector" id="css_selector" class="large-text code"
+                               value="<?php echo esc_attr( $s['css_selector'] ); ?>" />
+                        <p class="description">Puedes poner varios separados por coma; se usará el primero que exista en la página.</p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="available_templates">Plantillas disponibles (Certificate Builder)</label></th>
+                    <td>
+                        <textarea name="available_templates" id="available_templates" rows="6" class="large-text code"
+                                  placeholder="101|Predeterminada — Clásica&#10;102|Predeterminada — Moderna&#10;245|Personalizada — Enfoca2 Studios"><?php echo esc_textarea( $s['available_templates'] ); ?></textarea>
+                        <p class="description">
+                            Una plantilla por línea, formato <code>ID|Nombre a mostrar</code>. Incluye tanto las predeterminadas de TutorLMS
+                            como las personalizadas que hayas creado en el Certificate Builder. Para obtener el ID de cada una: ve a
+                            <strong>Tutor LMS Pro → Settings → Certificate → All Certificates</strong>, abre la plantilla en el editor y
+                            copia el número que aparece en la URL del navegador (<code>post=123</code> → ID es <code>123</code>).
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="paper_size">Tamaño de papel</label></th>
+                    <td>
+                        <select name="paper_size" id="paper_size">
+                            <?php foreach ( array( 'A4', 'Letter', 'Legal' ) as $ps ) : ?>
+                                <option value="<?php echo esc_attr( $ps ); ?>" <?php selected( $s['paper_size'], $ps ); ?>><?php echo $ps; ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="orientation">Orientación</label></th>
+                    <td>
+                        <select name="orientation" id="orientation">
+                            <option value="landscape" <?php selected( $s['orientation'], 'landscape' ); ?>>Horizontal</option>
+                            <option value="portrait" <?php selected( $s['orientation'], 'portrait' ); ?>>Vertical</option>
+                        </select>
+                    </td>
+                </tr>
+            </table>
+
+            <h2 class="title">Correo al enviar el certificado</h2>
+            <table class="form-table">
+                <tr>
+                    <th><label for="email_subject">Asunto</label></th>
+                    <td>
+                        <input type="text" name="email_subject" id="email_subject" class="large-text"
+                               value="<?php echo esc_attr( $s['email_subject'] ); ?>" />
+                        <p class="description">Placeholders disponibles: <code>{student_name}</code>, <code>{course_title}</code></p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="email_body">Mensaje</label></th>
+                    <td>
+                        <textarea name="email_body" id="email_body" rows="6" class="large-text"><?php echo esc_textarea( $s['email_body'] ); ?></textarea>
+                        <p class="description">Mismos placeholders que el asunto.</p>
+                    </td>
+                </tr>
+            </table>
+
+            <?php submit_button( 'Guardar ajustes', 'primary', 'tcp_pdf_save_settings' ); ?>
+        </form>
+    </div>
+    <?php
+}
+
+/**
+ * =========================================================================
+ * 2) PANTALLA PRINCIPAL: elegir plantilla + curso + alumno
+ * =========================================================================
+ */
+function tcp_pdf_render_generator_page() {
+    if ( ! current_user_can( 'manage_options' ) ) return;
+
+    $settings = tcp_pdf_get_settings();
+
+    if ( isset( $_GET['tcp_notice'] ) ) {
+        $notice = sanitize_text_field( $_GET['tcp_notice'] );
+        if ( $notice === 'email_sent' ) {
+            echo '<div class="notice notice-success is-dismissible"><p>Certificado enviado por correo.</p></div>';
+        } elseif ( $notice === 'email_failed' ) {
+            echo '<div class="notice notice-error is-dismissible"><p>No se pudo enviar el correo. Revisa la configuración de correo del sitio (SMTP).</p></div>';
+        }
+    }
+
+    if ( empty( $settings['url_template'] ) ) {
+        echo '<div class="wrap"><h1>Certificados PDF</h1>';
+        echo '<div class="notice notice-warning"><p>Primero configura la <strong>plantilla de URL del certificado</strong> en Ajustes.</p></div></div>';
+        return;
+    }
+
+    $templates = tcp_pdf_parse_templates( $settings['available_templates'] );
+
+    $courses = get_posts( array(
+        'post_type'      => 'courses',
+        'post_status'    => 'publish',
+        'posts_per_page' => -1,
+        'orderby'        => 'title',
+        'order'          => 'ASC',
+    ) );
+
+    $selected_template = isset( $_GET['template_id'] ) ? sanitize_text_field( $_GET['template_id'] ) : '';
+    $selected_course    = isset( $_GET['course_id'] ) ? intval( $_GET['course_id'] ) : 0;
+    ?>
+    <div class="wrap">
+        <h1>Generar certificado en PDF</h1>
+        <p>Elige la plantilla (opcional), el curso y descarga o envía el certificado en PDF con el diseño real ya configurado en TutorLMS.</p>
+
+        <form method="get">
+            <input type="hidden" name="page" value="tcp-pdf-generator" />
+            <table class="form-table" style="max-width:700px;">
+                <tr>
+                    <th style="width:160px;"><label for="template_id">Plantilla</label></th>
+                    <td>
+                        <select name="template_id" id="template_id">
+                            <option value="">— Usar la plantilla asignada al curso —</option>
+                            <?php foreach ( $templates as $tid => $tname ) : ?>
+                                <option value="<?php echo esc_attr( $tid ); ?>" <?php selected( $selected_template, (string) $tid ); ?>>
+                                    <?php echo esc_html( $tname ); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                        <?php if ( empty( $templates ) ) : ?>
+                            <p class="description">Aún no has cargado tu lista de plantillas. Ve a <strong>Ajustes</strong> para agregarlas.</p>
+                        <?php endif; ?>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="course_id">Curso</label></th>
+                    <td>
+                        <select name="course_id" id="course_id">
+                            <option value="">— Selecciona un curso —</option>
+                            <?php foreach ( $courses as $course ) : ?>
+                                <option value="<?php echo esc_attr( $course->ID ); ?>" <?php selected( $selected_course, $course->ID ); ?>>
+                                    <?php echo esc_html( $course->post_title ); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                        <button type="submit" class="button">Ver alumnos</button>
+                    </td>
+                </tr>
+            </table>
+        </form>
+
+        <?php
+        if ( $selected_course ) {
+            $students = tcp_pdf_get_enrolled_students( $selected_course );
+
+            if ( empty( $students ) ) {
+                echo '<p>No se encontraron alumnos inscritos en este curso.</p>';
+            } else {
+                echo '<table class="widefat striped" style="margin-top:20px;max-width:900px;">';
+                echo '<thead><tr><th>Alumno</th><th>Email</th><th style="width:320px;">Acciones</th></tr></thead><tbody>';
+                foreach ( $students as $student ) {
+                    $common_args = array(
+                        'course_id'   => $selected_course,
+                        'user_id'     => $student->ID,
+                        'template_id' => $selected_template,
+                    );
+
+                    $download_url = wp_nonce_url(
+                        add_query_arg( array_merge( array( 'action' => 'tcp_generate_certificate' ), $common_args ), admin_url( 'admin-post.php' ) ),
+                        'tcp_certificate_' . $student->ID . '_' . $selected_course
+                    );
+                    $email_url = wp_nonce_url(
+                        add_query_arg( array_merge( array( 'action' => 'tcp_email_certificate' ), $common_args ), admin_url( 'admin-post.php' ) ),
+                        'tcp_certificate_' . $student->ID . '_' . $selected_course
+                    );
+
+                    echo '<tr>';
+                    echo '<td>' . esc_html( $student->display_name ) . '</td>';
+                    echo '<td>' . esc_html( $student->user_email ) . '</td>';
+                    echo '<td>';
+                    echo '<a href="' . esc_url( $download_url ) . '" class="button button-primary">Descargar PDF</a> ';
+                    echo '<a href="' . esc_url( $email_url ) . '" class="button">Enviar por correo</a>';
+                    echo '</td>';
+                    echo '</tr>';
+                }
+                echo '</tbody></table>';
+            }
+        }
+        ?>
+    </div>
+    <?php
+}
+
+function tcp_pdf_get_enrolled_students( $course_id ) {
+    $enrollments = get_posts( array(
+        'post_type'      => 'tutor_enrolled',
+        'post_parent'    => $course_id,
+        'post_status'    => 'completed',
+        'posts_per_page' => -1,
+        'fields'         => 'ids',
+    ) );
+
+    if ( empty( $enrollments ) ) {
+        $enrollments = get_posts( array(
+            'post_type'      => 'tutor_enrolled',
+            'post_parent'    => $course_id,
+            'post_status'    => 'any',
+            'posts_per_page' => -1,
+            'fields'         => 'ids',
+        ) );
+    }
+
+    $user_ids = array();
+    foreach ( $enrollments as $enrollment_id ) {
+        $post = get_post( $enrollment_id );
+        if ( $post ) {
+            $user_ids[] = $post->post_author;
+        }
+    }
+    $user_ids = array_unique( $user_ids );
+
+    if ( empty( $user_ids ) ) return array();
+
+    return get_users( array( 'include' => $user_ids, 'orderby' => 'display_name' ) );
+}
+
+/**
+ * =========================================================================
+ * 3) GENERACIÓN DEL PDF (compartida entre descarga y envío por correo)
+ * =========================================================================
+ */
+add_action( 'admin_post_tcp_generate_certificate', 'tcp_pdf_handle_download' );
+add_action( 'admin_post_tcp_email_certificate', 'tcp_pdf_handle_email' );
+
+function tcp_pdf_get_request_params() {
+    $course_id   = isset( $_GET['course_id'] ) ? intval( $_GET['course_id'] ) : 0;
+    $user_id     = isset( $_GET['user_id'] ) ? intval( $_GET['user_id'] ) : 0;
+    $template_id = isset( $_GET['template_id'] ) ? sanitize_text_field( $_GET['template_id'] ) : '';
+
+    check_admin_referer( 'tcp_certificate_' . $user_id . '_' . $course_id );
+
+    if ( ! $course_id || ! $user_id ) {
+        wp_die( 'Faltan parámetros.' );
+    }
+
+    return array( $course_id, $user_id, $template_id );
+}
+
+function tcp_pdf_handle_download() {
+    if ( ! current_user_can( 'manage_options' ) ) wp_die( 'No autorizado.' );
+
+    list( $course_id, $user_id, $template_id ) = tcp_pdf_get_request_params();
+
+    $html = tcp_pdf_fetch_certificate_html( $course_id, $user_id, $template_id );
+    if ( is_wp_error( $html ) ) {
+        wp_die( 'No se pudo obtener el certificado: ' . esc_html( $html->get_error_message() ) );
+    }
+
+    $dompdf = tcp_pdf_render_dompdf( $html );
+    $filename = tcp_pdf_build_filename( $course_id, $user_id );
+
+    $dompdf->stream( $filename, array( 'Attachment' => true ) );
+    exit;
+}
+
+function tcp_pdf_handle_email() {
+    if ( ! current_user_can( 'manage_options' ) ) wp_die( 'No autorizado.' );
+
+    list( $course_id, $user_id, $template_id ) = tcp_pdf_get_request_params();
+
+    $html = tcp_pdf_fetch_certificate_html( $course_id, $user_id, $template_id );
+    $redirect_base = admin_url( 'admin.php?page=tcp-pdf-generator&course_id=' . $course_id . '&template_id=' . rawurlencode( $template_id ) );
+
+    if ( is_wp_error( $html ) ) {
+        wp_die( 'No se pudo obtener el certificado: ' . esc_html( $html->get_error_message() ) );
+    }
+
+    $dompdf = tcp_pdf_render_dompdf( $html );
+    $filename = tcp_pdf_build_filename( $course_id, $user_id );
+
+    $upload_dir = wp_upload_dir();
+    $tmp_dir = trailingslashit( $upload_dir['basedir'] ) . 'tcp-certificates-tmp/';
+    if ( ! file_exists( $tmp_dir ) ) {
+        wp_mkdir_p( $tmp_dir );
+    }
+    $tmp_path = $tmp_dir . $filename;
+    file_put_contents( $tmp_path, $dompdf->output() );
+
+    $student = get_userdata( $user_id );
+    $course  = get_post( $course_id );
+
+    $settings = tcp_pdf_get_settings();
+    $placeholders = array(
+        '{student_name}' => $student ? $student->display_name : '',
+        '{course_title}' => $course ? $course->post_title : '',
+    );
+    $subject = strtr( $settings['email_subject'], $placeholders );
+    $body    = strtr( $settings['email_body'], $placeholders );
+
+    $sent = false;
+    if ( $student && is_email( $student->user_email ) ) {
+        $sent = wp_mail( $student->user_email, $subject, $body, array(), array( $tmp_path ) );
+    }
+
+    @unlink( $tmp_path );
+
+    wp_redirect( $redirect_base . '&tcp_notice=' . ( $sent ? 'email_sent' : 'email_failed' ) );
+    exit;
+}
+
+function tcp_pdf_build_filename( $course_id, $user_id ) {
+    $student = get_userdata( $user_id );
+    $course  = get_post( $course_id );
+    return sanitize_file_name( 'certificado-' . ( $student ? $student->user_login : $user_id ) . '-' . ( $course ? $course->post_name : $course_id ) . '.pdf' );
+}
+
+/**
+ * Descarga el HTML real del certificado, autenticado como el alumno,
+ * y recorta solo el bloque del certificado según el selector CSS.
+ */
+function tcp_pdf_fetch_certificate_html( $course_id, $user_id, $template_id = '' ) {
+    $settings = tcp_pdf_get_settings();
+
+    $url = str_replace(
+        array( '{course_id}', '{user_id}', '{template_id}' ),
+        array( $course_id, $user_id, $template_id ),
+        $settings['url_template']
+    );
+    // Si no se usó el placeholder {template_id} en la plantilla pero sí se eligió
+    // una plantilla, lo agregamos como parámetro extra por si tu instalación lo soporta.
+    if ( $template_id && strpos( $settings['url_template'], '{template_id}' ) === false ) {
+        $url = add_query_arg( 'template_id', $template_id, $url );
+    }
+
+    $auth_cookie = wp_generate_auth_cookie( $user_id, time() + 300, 'logged_in' );
+    $cookie_name = defined( 'LOGGED_IN_COOKIE' ) ? LOGGED_IN_COOKIE : 'wordpress_logged_in';
+
+    $response = wp_remote_get( $url, array(
+        'timeout'   => 30,
+        'sslverify' => true,
+        'headers'   => array( 'Cookie' => $cookie_name . '=' . $auth_cookie ),
+    ) );
+
+    if ( is_wp_error( $response ) ) return $response;
+
+    $code = wp_remote_retrieve_response_code( $response );
+    if ( $code !== 200 ) {
+        return new WP_Error( 'tcp_http_error', 'La página del certificado respondió con código ' . $code . '. Revisa la plantilla de URL en Ajustes.' );
+    }
+
+    $full_html = wp_remote_retrieve_body( $response );
+
+    $inner_html = tcp_pdf_extract_by_selector( $full_html, $settings['css_selector'] );
+    if ( ! $inner_html ) {
+        return new WP_Error( 'tcp_selector_not_found', 'No se encontró el selector CSS del certificado en la página. Ajusta el selector en Ajustes.' );
+    }
+
+    $base = trailingslashit( parse_url( $url, PHP_URL_SCHEME ) . '://' . parse_url( $url, PHP_URL_HOST ) );
+    $inner_html = preg_replace( '/src="\//', 'src="' . $base, $inner_html );
+
+    preg_match_all( '/<link[^>]+rel=["\']stylesheet["\'][^>]*>/i', $full_html, $links );
+    $styles_html = implode( "\n", $links[0] );
+    $styles_html = preg_replace( '/href="\//', 'href="' . $base, $styles_html );
+
+    return '<!DOCTYPE html><html><head><meta charset="UTF-8">' . $styles_html . '</head><body>' . $inner_html . '</body></html>';
+}
+
+function tcp_pdf_extract_by_selector( $html, $selector_list ) {
+    if ( empty( $html ) ) return false;
+
+    $selectors = array_map( 'trim', explode( ',', $selector_list ) );
+
+    libxml_use_internal_errors( true );
+    $dom = new DOMDocument();
+    $dom->loadHTML( '<?xml encoding="UTF-8">' . $html );
+    libxml_clear_errors();
+    $xpath = new DOMXPath( $dom );
+
+    foreach ( $selectors as $selector ) {
+        $node = null;
+        if ( strpos( $selector, '#' ) === 0 ) {
+            $id = substr( $selector, 1 );
+            $node = $xpath->query( "//*[@id='{$id}']" )->item( 0 );
+        } elseif ( strpos( $selector, '.' ) === 0 ) {
+            $class = substr( $selector, 1 );
+            $node = $xpath->query( "//*[contains(concat(' ', normalize-space(@class), ' '), ' {$class} ')]" )->item( 0 );
+        }
+        if ( $node ) return $dom->saveHTML( $node );
+    }
+    return false;
+}
+
+/**
+ * Instancia y renderiza dompdf a partir del HTML dado. Devuelve el objeto
+ * Dompdf ya renderizado (para stream() o output()).
+ */
+function tcp_pdf_render_dompdf( $html ) {
+    if ( ! class_exists( '\Dompdf\Dompdf' ) ) {
+        wp_die( 'dompdf no está instalado. Ejecuta "composer require dompdf/dompdf" dentro de la carpeta de este plugin.' );
+    }
+
+    $settings = tcp_pdf_get_settings();
+
+    $options = new \Dompdf\Options();
+    $options->set( 'isRemoteEnabled', true );
+    $options->set( 'isHtml5ParserEnabled', true );
+    $options->set( 'defaultFont', 'DejaVu Sans' );
+
+    $dompdf = new \Dompdf\Dompdf( $options );
+    $dompdf->loadHtml( $html, 'UTF-8' );
+    $dompdf->setPaper( $settings['paper_size'], $settings['orientation'] );
+    $dompdf->render();
+
+    return $dompdf;
+}
