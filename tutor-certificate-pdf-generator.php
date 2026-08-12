@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Tutor Certificate PDF Generator (Admin)
  * Description: Genera el certificado real de TutorLMS (detecta la URL y las plantillas automaticamente) como PDF server-side con dompdf, desde el administrador de WordPress. Permite descargarlo o enviarlo por correo al alumno, sin configurar URLs a mano.
- * Version: 1.3.0
+ * Version: 1.4.0
  * Author: Tony
  * Text Domain: tutor-cert-pdf
  *
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Seguridad: no acceso directo.
 }
 
-define( 'TCP_PDF_VERSION', '1.3.0' );
+define( 'TCP_PDF_VERSION', '1.4.0' );
 define( 'TCP_PDF_DIR', plugin_dir_path( __FILE__ ) );
 define( 'TCP_PDF_OPTION_KEY', 'tcp_pdf_settings' );
 
@@ -51,6 +51,14 @@ add_action( 'admin_menu', function () {
         'manage_options',
         'tcp-pdf-settings',
         'tcp_pdf_render_settings_page'
+    );
+    add_submenu_page(
+        'tcp-pdf-generator',
+        'Diagnóstico — Certificados PDF',
+        'Diagnóstico',
+        'manage_options',
+        'tcp-pdf-diagnostics',
+        'tcp_pdf_render_diagnostics_page'
     );
 } );
 
@@ -438,9 +446,140 @@ function tcp_pdf_get_enrolled_students( $course_id ) {
 
 /**
  * =========================================================================
- * 3) GENERACIÓN DEL PDF (compartida entre descarga y envío por correo)
+ * DIAGNÓSTICO: prueba paso a paso el descubrimiento automático de la URL
+ * del certificado y muestra TODO lo que encontró, para poder identificar
+ * a mano el enlace correcto si la detección automática no acierta.
  * =========================================================================
  */
+function tcp_pdf_render_diagnostics_page() {
+    if ( ! current_user_can( 'manage_options' ) ) return;
+
+    $courses = get_posts( array(
+        'post_type'      => 'courses',
+        'post_status'    => 'publish',
+        'posts_per_page' => -1,
+        'orderby'        => 'title',
+        'order'          => 'ASC',
+    ) );
+
+    $selected_course = isset( $_GET['course_id'] ) ? intval( $_GET['course_id'] ) : 0;
+    $selected_user   = isset( $_GET['user_id'] ) ? intval( $_GET['user_id'] ) : 0;
+    ?>
+    <div class="wrap">
+        <h1>Diagnóstico de detección de certificado</h1>
+        <p>Elige un curso y un alumno inscrito para ver exactamente qué páginas prueba el plugin y qué enlaces encuentra en cada una.</p>
+
+        <form method="get">
+            <input type="hidden" name="page" value="tcp-pdf-diagnostics" />
+            <table class="form-table" style="max-width:700px;">
+                <tr>
+                    <th style="width:160px;"><label for="course_id">Curso</label></th>
+                    <td>
+                        <select name="course_id" id="course_id" onchange="this.form.submit()">
+                            <option value="">— Selecciona un curso —</option>
+                            <?php foreach ( $courses as $course ) : ?>
+                                <option value="<?php echo esc_attr( $course->ID ); ?>" <?php selected( $selected_course, $course->ID ); ?>>
+                                    <?php echo esc_html( $course->post_title ); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </td>
+                </tr>
+                <?php if ( $selected_course ) :
+                    $students = tcp_pdf_get_enrolled_students( $selected_course );
+                    ?>
+                    <tr>
+                        <th><label for="user_id">Alumno</label></th>
+                        <td>
+                            <select name="user_id" id="user_id" onchange="this.form.submit()">
+                                <option value="">— Selecciona un alumno —</option>
+                                <?php foreach ( $students as $student ) : ?>
+                                    <option value="<?php echo esc_attr( $student->ID ); ?>" <?php selected( $selected_user, $student->ID ); ?>>
+                                        <?php echo esc_html( $student->display_name ); ?>
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        </td>
+                    </tr>
+                <?php endif; ?>
+            </table>
+        </form>
+
+        <?php
+        if ( $selected_course && $selected_user ) {
+            tcp_pdf_run_diagnostics( $selected_user, $selected_course );
+        }
+        ?>
+    </div>
+    <?php
+}
+
+function tcp_pdf_diag_print_links( $links, $limit = 40 ) {
+    if ( empty( $links ) ) {
+        echo '<p><em>No se encontraron enlaces.</em></p>';
+        return;
+    }
+    echo '<table class="widefat striped" style="margin:10px 0 20px;"><thead><tr><th style="width:50%;">Href</th><th>Texto del enlace</th></tr></thead><tbody>';
+    $i = 0;
+    foreach ( $links as $l ) {
+        if ( $i++ >= $limit ) break;
+        echo '<tr><td><code>' . esc_html( $l['href'] ) . '</code></td><td>' . esc_html( $l['text'] ) . '</td></tr>';
+    }
+    echo '</tbody></table>';
+}
+
+function tcp_pdf_run_diagnostics( $user_id, $course_id ) {
+    $base = home_url( '/' );
+    $course_title = get_the_title( $course_id );
+
+    echo '<hr><h2>Resultado del diagnóstico</h2>';
+    echo '<p>Curso: <strong>' . esc_html( $course_title ) . '</strong> (ID ' . intval( $course_id ) . ') — Alumno ID ' . intval( $user_id ) . '</p>';
+
+    // Paso 1: dashboard.
+    $dashboard_url = home_url( '/dashboard/' );
+    echo '<h3>Paso 1 — Abrir ' . esc_html( $dashboard_url ) . '</h3>';
+    $dashboard_html = tcp_pdf_http_get_as_user( $dashboard_url, $user_id );
+    if ( is_wp_error( $dashboard_html ) ) {
+        echo '<div class="notice notice-error inline"><p>Error: ' . esc_html( $dashboard_html->get_error_message() ) . '</p></div>';
+        echo '<p>Esto sugiere que la URL base del panel del alumno no es <code>/dashboard/</code> en tu instalación. Revisa qué slug usa tu sitio (por ejemplo podría ser <code>/estudiante/</code>, <code>/mi-cuenta/</code>, etc.) y avísame para ajustarlo.</p>';
+        return;
+    }
+    echo '<p>OK — página cargada (' . number_format( strlen( $dashboard_html ) ) . ' caracteres).</p>';
+
+    echo '<p><strong>Todos los enlaces encontrados en el dashboard</strong> (revisa cuál lleva a la sección de certificados):</p>';
+    $all_dashboard_links = tcp_pdf_extract_links( $dashboard_html, null );
+    tcp_pdf_diag_print_links( $all_dashboard_links );
+
+    $cert_nav_links = tcp_pdf_extract_links( $dashboard_html, 'certificat' );
+    echo '<p><strong>De esos, los que contienen "certificat" en el href:</strong></p>';
+    tcp_pdf_diag_print_links( $cert_nav_links );
+
+    if ( ! empty( $cert_nav_links ) ) {
+        $list_url = tcp_pdf_resolve_url( $cert_nav_links[0]['href'], $base );
+        echo '<p>➜ El plugin usaría esta URL para el paso 2: <code>' . esc_html( $list_url ) . '</code></p>';
+    } else {
+        $list_url = home_url( '/dashboard/my-certificates/' );
+        echo '<p>➜ No se encontró un enlace con "certificat" en el href, así que el plugin intentaría la URL de respaldo: <code>' . esc_html( $list_url ) . '</code></p>';
+    }
+
+    // Paso 2: página de lista de certificados (o respaldo).
+    echo '<h3>Paso 2 — Abrir ' . esc_html( $list_url ) . '</h3>';
+    $list_html = tcp_pdf_http_get_as_user( $list_url, $user_id );
+    if ( is_wp_error( $list_html ) ) {
+        echo '<div class="notice notice-error inline"><p>Error: ' . esc_html( $list_html->get_error_message() ) . '</p></div>';
+        echo '<p>Revisa en la tabla de enlaces del Paso 1 cuál <em>sí</em> lleva a la sección de certificados o al curso completado, y pégalo (con el ID del curso/alumno reemplazado por <code>{course_id}</code> / <code>{user_id}</code>) en el campo "URL manual del certificado" en Ajustes.</p>';
+        return;
+    }
+    echo '<p>OK — página cargada (' . number_format( strlen( $list_html ) ) . ' caracteres).</p>';
+
+    echo '<p><strong>Todos los enlaces encontrados en esa página:</strong></p>';
+    $all_list_links = tcp_pdf_extract_links( $list_html, null );
+    tcp_pdf_diag_print_links( $all_list_links );
+
+    echo '<p>Busca en la tabla de arriba el enlace cuyo texto se parezca al nombre del curso ("' . esc_html( $course_title ) . '") o a "Ver certificado" / "Descargar certificado". Ese es el que necesitamos.</p>';
+}
+
+
 add_action( 'admin_post_tcp_generate_certificate', 'tcp_pdf_handle_download' );
 add_action( 'admin_post_tcp_email_certificate', 'tcp_pdf_handle_email' );
 

@@ -91,10 +91,21 @@ Configura el **asunto** y el **mensaje** del correo que recibirá el alumno al u
 
 ## Changelog
 
+- **1.4.0** — Nueva pantalla "Diagnóstico": elige curso + alumno y muestra paso a paso qué URLs prueba el plugin y todos los enlaces reales que encuentra en cada página, para identificar a mano el correcto cuando la detección automática no acierta.
 - **1.3.0** — La URL del certificado ya no hay que configurarla: el plugin la descubre automáticamente navegando el panel del alumno (dashboard → "Mis certificados" → certificado del curso). El campo de URL manual queda como respaldo avanzado opcional.
 - **1.2.0** — El menú de plantillas ahora se llena automáticamente con las plantillas reales del Certificate Builder (detector automático de post type en Ajustes), en vez de tener que copiar IDs a mano.
 - **1.1.0** — Selector de plantilla (predeterminada/personalizada), envío del certificado por correo al alumno, README.
 - **1.0.0** — Versión inicial: descarga de certificado en PDF por curso/alumno.
+
+## Si el descubrimiento automático no encuentra la sección de certificados
+
+Ve a **Certificados PDF → Diagnóstico**, elige el curso y el alumno con el error, y verás:
+
+1. Si `/dashboard/` cargó correctamente (si no, tu panel de alumno usa otro slug base — dímelo y lo ajustamos).
+2. **Todos** los enlaces reales encontrados en esa página, para que identifiques cuál lleva a los certificados.
+3. El mismo detalle para la página de la lista de certificados.
+
+Con esos enlaces reales de tu sitio (no una URL genérica), puedes pegar el correcto en **Ajustes → URL manual del certificado** (reemplazando el ID del curso por `{course_id}` y el del alumno por `{user_id}`) como respaldo, mientras afinamos la detección automática para tu instalación específica.
 
 ## Cómo funciona el descubrimiento automático de la URL (v1.3.0+)
 
