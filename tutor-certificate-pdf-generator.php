@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Tutor Certificate PDF Generator (Admin)
  * Description: Genera el certificado real de TutorLMS (detecta la URL y las plantillas automaticamente) como PDF server-side con dompdf, desde el administrador de WordPress. Permite descargarlo o enviarlo por correo al alumno, sin configurar URLs a mano.
- * Version: 1.4.0
+ * Version: 1.4.1
  * Author: Tony
  * Text Domain: tutor-cert-pdf
  *
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Seguridad: no acceso directo.
 }
 
-define( 'TCP_PDF_VERSION', '1.4.0' );
+define( 'TCP_PDF_VERSION', '1.4.1' );
 define( 'TCP_PDF_DIR', plugin_dir_path( __FILE__ ) );
 define( 'TCP_PDF_OPTION_KEY', 'tcp_pdf_settings' );
 
@@ -550,16 +550,16 @@ function tcp_pdf_run_diagnostics( $user_id, $course_id ) {
     $all_dashboard_links = tcp_pdf_extract_links( $dashboard_html, null );
     tcp_pdf_diag_print_links( $all_dashboard_links );
 
-    $cert_nav_links = tcp_pdf_extract_links( $dashboard_html, 'certificat' );
-    echo '<p><strong>De esos, los que contienen "certificat" en el href:</strong></p>';
+    $cert_nav_links = tcp_pdf_extract_links( $dashboard_html, 'certific' );
+    echo '<p><strong>De esos, los que contienen "certific" en el href (cubre "certificate" y "certificado"):</strong></p>';
     tcp_pdf_diag_print_links( $cert_nav_links );
 
     if ( ! empty( $cert_nav_links ) ) {
         $list_url = tcp_pdf_resolve_url( $cert_nav_links[0]['href'], $base );
         echo '<p>➜ El plugin usaría esta URL para el paso 2: <code>' . esc_html( $list_url ) . '</code></p>';
     } else {
-        $list_url = home_url( '/dashboard/my-certificates/' );
-        echo '<p>➜ No se encontró un enlace con "certificat" en el href, así que el plugin intentaría la URL de respaldo: <code>' . esc_html( $list_url ) . '</code></p>';
+        $list_url = home_url( '/dashboard/certificado-de-tutor/' );
+        echo '<p>➜ No se encontró un enlace con "certific" en el href, así que el plugin intentaría la URL de respaldo: <code>' . esc_html( $list_url ) . '</code></p>';
     }
 
     // Paso 2: página de lista de certificados (o respaldo).
@@ -744,23 +744,37 @@ function tcp_pdf_discover_certificate_url( $user_id, $course_id ) {
     $dashboard_html = tcp_pdf_http_get_as_user( $dashboard_url, $user_id );
     if ( is_wp_error( $dashboard_html ) ) return $dashboard_html;
 
-    $cert_nav_links = tcp_pdf_extract_links( $dashboard_html, 'certificat' );
+    $cert_nav_links = tcp_pdf_extract_links( $dashboard_html, 'certific' );
 
+    $list_html = null;
     if ( ! empty( $cert_nav_links ) ) {
-        $list_url = tcp_pdf_resolve_url( $cert_nav_links[0]['href'], $base );
-    } else {
-        // Alternativa habitual si no se encontró el enlace en el menú.
-        $list_url = home_url( '/dashboard/my-certificates/' );
+        $list_url  = tcp_pdf_resolve_url( $cert_nav_links[0]['href'], $base );
+        $list_html = tcp_pdf_http_get_as_user( $list_url, $user_id );
     }
 
-    $list_html = tcp_pdf_http_get_as_user( $list_url, $user_id );
-    if ( is_wp_error( $list_html ) ) {
-        return new WP_Error( 'tcp_no_cert_section', 'No se pudo encontrar la sección "Mis certificados" del panel del alumno. Verifica que el addon de Certificados esté activo en TutorLMS y que este alumno tenga al menos un certificado.' );
+    // Si no se encontró un enlace, o la página a la que apuntaba no cargó,
+    // se prueban rutas conocidas (incluye el slug en español que usa TutorLMS
+    // en instalaciones con el dashboard traducido).
+    if ( empty( $list_html ) || is_wp_error( $list_html ) ) {
+        $fallback_slugs = array( 'certificado-de-tutor', 'certificados', 'mis-certificados', 'my-certificates' );
+        foreach ( $fallback_slugs as $slug ) {
+            $try_url  = home_url( '/dashboard/' . $slug . '/' );
+            $try_html = tcp_pdf_http_get_as_user( $try_url, $user_id );
+            if ( ! is_wp_error( $try_html ) ) {
+                $list_url  = $try_url;
+                $list_html = $try_html;
+                break;
+            }
+        }
+    }
+
+    if ( empty( $list_html ) || is_wp_error( $list_html ) ) {
+        return new WP_Error( 'tcp_no_cert_section', 'No se pudo encontrar la sección "Mis certificados" del panel del alumno. Verifica que el addon de Certificados esté activo en TutorLMS y que este alumno tenga al menos un certificado. Usa la página de Diagnóstico para ver los enlaces reales del dashboard.' );
     }
 
     // Paso 2: dentro de la lista, ubicar el enlace del curso solicitado.
     $course_title = get_the_title( $course_id );
-    $candidates = tcp_pdf_extract_links( $list_html, 'certificat' );
+    $candidates = tcp_pdf_extract_links( $list_html, 'certific' );
     if ( empty( $candidates ) ) {
         $candidates = tcp_pdf_extract_links( $list_html, null );
     }

@@ -91,6 +91,7 @@ Configura el **asunto** y el **mensaje** del correo que recibirá el alumno al u
 
 ## Changelog
 
+- **1.4.1** — La detección ahora busca "certific" (cubre tanto "certificate" como "certificado") en vez de solo el término en inglés, y agrega varios slugs de respaldo en español (incluyendo `/dashboard/certificado-de-tutor/`, el que usa este sitio) además de reintentar automáticamente si el primer enlace encontrado no carga.
 - **1.4.0** — Nueva pantalla "Diagnóstico": elige curso + alumno y muestra paso a paso qué URLs prueba el plugin y todos los enlaces reales que encuentra en cada página, para identificar a mano el correcto cuando la detección automática no acierta.
 - **1.3.0** — La URL del certificado ya no hay que configurarla: el plugin la descubre automáticamente navegando el panel del alumno (dashboard → "Mis certificados" → certificado del curso). El campo de URL manual queda como respaldo avanzado opcional.
 - **1.2.0** — El menú de plantillas ahora se llena automáticamente con las plantillas reales del Certificate Builder (detector automático de post type en Ajustes), en vez de tener que copiar IDs a mano.
