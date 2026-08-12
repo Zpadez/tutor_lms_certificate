@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Tutor Certificate PDF Generator (Admin)
- * Description: Genera el certificado real de TutorLMS (plantillas predeterminadas o personalizadas del Certificate Builder) como PDF server-side con dompdf, desde el administrador de WordPress. Permite descargarlo o enviarlo por correo al alumno.
- * Version: 1.2.0
+ * Description: Genera el certificado real de TutorLMS (detecta la URL y las plantillas automaticamente) como PDF server-side con dompdf, desde el administrador de WordPress. Permite descargarlo o enviarlo por correo al alumno, sin configurar URLs a mano.
+ * Version: 1.3.0
  * Author: Tony
  * Text Domain: tutor-cert-pdf
  *
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit; // Seguridad: no acceso directo.
 }
 
-define( 'TCP_PDF_VERSION', '1.2.0' );
+define( 'TCP_PDF_VERSION', '1.3.0' );
 define( 'TCP_PDF_DIR', plugin_dir_path( __FILE__ ) );
 define( 'TCP_PDF_OPTION_KEY', 'tcp_pdf_settings' );
 
@@ -208,16 +208,17 @@ function tcp_pdf_render_settings_page() {
                     </td>
                 </tr>
                 <tr>
-                    <th><label for="url_template">Plantilla de URL del certificado</label></th>
+                    <th><label for="url_template">URL manual del certificado (opcional / avanzado)</label></th>
                     <td>
                         <input type="text" name="url_template" id="url_template" class="large-text code"
                                value="<?php echo esc_attr( $s['url_template'] ); ?>"
-                               placeholder="https://tusitio.com/certificate/{course_id}/?user_id={user_id}&template_id={template_id}" />
+                               placeholder="https://tusitio.com/certificate/{course_id}/?user_id={user_id}" />
                         <p class="description">
-                            Copia la URL real del certificado desde el navegador y reemplaza el ID del curso por <code>{course_id}</code>
-                            y el del alumno por <code>{user_id}</code>. Si tu instalación permite forzar una plantilla específica por
-                            parámetro de URL, agrega también <code>{template_id}</code>; si no lo soporta, déjalo fuera y el generador
-                            usará automáticamente la plantilla ya asignada al curso.
+                            <strong>Normalmente no necesitas llenar esto.</strong> Por defecto el plugin encuentra la URL del
+                            certificado solo, navegando el panel del alumno igual que lo haría su navegador. Usa este campo
+                            únicamente si el detector automático falla en tu instalación: pega aquí la URL real (view-source
+                            o clic derecho → Copiar enlace en el botón "Ver certificado" del panel de un alumno de prueba) y
+                            reemplaza el ID del curso por <code>{course_id}</code> y el del alumno por <code>{user_id}</code>.
                         </p>
                     </td>
                 </tr>
@@ -305,12 +306,6 @@ function tcp_pdf_render_generator_page() {
         } elseif ( $notice === 'email_failed' ) {
             echo '<div class="notice notice-error is-dismissible"><p>No se pudo enviar el correo. Revisa la configuración de correo del sitio (SMTP).</p></div>';
         }
-    }
-
-    if ( empty( $settings['url_template'] ) ) {
-        echo '<div class="wrap"><h1>Certificados PDF</h1>';
-        echo '<div class="notice notice-warning"><p>Primero configura la <strong>plantilla de URL del certificado</strong> en Ajustes.</p></div></div>';
-        return;
     }
 
     $templates = tcp_pdf_get_all_templates();
@@ -532,29 +527,17 @@ function tcp_pdf_build_filename( $course_id, $user_id ) {
 }
 
 /**
- * Descarga el HTML real del certificado, autenticado como el alumno,
- * y recorta solo el bloque del certificado según el selector CSS.
+ * Hace una petición HTTP autenticada como el alumno indicado (cookie de
+ * sesión temporal generada server-side), y devuelve el HTML del body.
  */
-function tcp_pdf_fetch_certificate_html( $course_id, $user_id, $template_id = '' ) {
-    $settings = tcp_pdf_get_settings();
-
-    $url = str_replace(
-        array( '{course_id}', '{user_id}', '{template_id}' ),
-        array( $course_id, $user_id, $template_id ),
-        $settings['url_template']
-    );
-    // Si no se usó el placeholder {template_id} en la plantilla pero sí se eligió
-    // una plantilla, lo agregamos como parámetro extra por si tu instalación lo soporta.
-    if ( $template_id && strpos( $settings['url_template'], '{template_id}' ) === false ) {
-        $url = add_query_arg( 'template_id', $template_id, $url );
-    }
-
+function tcp_pdf_http_get_as_user( $url, $user_id ) {
     $auth_cookie = wp_generate_auth_cookie( $user_id, time() + 300, 'logged_in' );
     $cookie_name = defined( 'LOGGED_IN_COOKIE' ) ? LOGGED_IN_COOKIE : 'wordpress_logged_in';
 
     $response = wp_remote_get( $url, array(
         'timeout'   => 30,
         'sslverify' => true,
+        'redirection' => 5,
         'headers'   => array( 'Cookie' => $cookie_name . '=' . $auth_cookie ),
     ) );
 
@@ -562,14 +545,143 @@ function tcp_pdf_fetch_certificate_html( $course_id, $user_id, $template_id = ''
 
     $code = wp_remote_retrieve_response_code( $response );
     if ( $code !== 200 ) {
-        return new WP_Error( 'tcp_http_error', 'La página del certificado respondió con código ' . $code . '. Revisa la plantilla de URL en Ajustes.' );
+        return new WP_Error( 'tcp_http_error', 'La página ' . $url . ' respondió con código ' . $code . '.' );
     }
 
-    $full_html = wp_remote_retrieve_body( $response );
+    return wp_remote_retrieve_body( $response );
+}
+
+/**
+ * Extrae todos los enlaces <a href="..."> de un HTML, opcionalmente
+ * filtrando solo los que contengan $needle en el href. Devuelve un array
+ * de ['href' => url absoluta, 'text' => texto visible del enlace].
+ */
+function tcp_pdf_extract_links( $html, $needle = null ) {
+    if ( empty( $html ) ) return array();
+
+    libxml_use_internal_errors( true );
+    $dom = new DOMDocument();
+    $dom->loadHTML( '<?xml encoding="UTF-8">' . $html );
+    libxml_clear_errors();
+    $xpath = new DOMXPath( $dom );
+
+    $found = array();
+    foreach ( $xpath->query( '//a[@href]' ) as $a ) {
+        $href = $a->getAttribute( 'href' );
+        if ( ! $href || strpos( $href, '#' ) === 0 || stripos( $href, 'javascript:' ) === 0 ) continue;
+        if ( $needle && stripos( $href, $needle ) === false ) continue;
+        $found[] = array(
+            'href' => $href,
+            'text' => trim( preg_replace( '/\s+/', ' ', $a->textContent ) ),
+        );
+    }
+    return $found;
+}
+
+function tcp_pdf_resolve_url( $href, $base ) {
+    if ( strpos( $href, 'http://' ) === 0 || strpos( $href, 'https://' ) === 0 ) {
+        return $href;
+    }
+    return rtrim( $base, '/' ) . '/' . ltrim( $href, '/' );
+}
+
+/**
+ * DESCUBRIMIENTO AUTOMÁTICO de la URL del certificado, sin que el admin
+ * tenga que copiar nada. Navega el panel del alumno como lo haría su
+ * propio navegador:
+ *   1) Abre /dashboard/ autenticado como ese alumno.
+ *   2) Encuentra el enlace a "Mis certificados" (o similar).
+ *   3) En esa lista, encuentra el enlace del certificado que corresponde
+ *      al curso pedido (por coincidencia de título del curso, o del ID
+ *      en el href si aparece).
+ * Devuelve la URL final del certificado, o un WP_Error explicando en qué
+ * paso falló.
+ */
+function tcp_pdf_discover_certificate_url( $user_id, $course_id ) {
+    $base = home_url( '/' );
+
+    // Paso 1: panel del alumno.
+    $dashboard_url = home_url( '/dashboard/' );
+    $dashboard_html = tcp_pdf_http_get_as_user( $dashboard_url, $user_id );
+    if ( is_wp_error( $dashboard_html ) ) return $dashboard_html;
+
+    $cert_nav_links = tcp_pdf_extract_links( $dashboard_html, 'certificat' );
+
+    if ( ! empty( $cert_nav_links ) ) {
+        $list_url = tcp_pdf_resolve_url( $cert_nav_links[0]['href'], $base );
+    } else {
+        // Alternativa habitual si no se encontró el enlace en el menú.
+        $list_url = home_url( '/dashboard/my-certificates/' );
+    }
+
+    $list_html = tcp_pdf_http_get_as_user( $list_url, $user_id );
+    if ( is_wp_error( $list_html ) ) {
+        return new WP_Error( 'tcp_no_cert_section', 'No se pudo encontrar la sección "Mis certificados" del panel del alumno. Verifica que el addon de Certificados esté activo en TutorLMS y que este alumno tenga al menos un certificado.' );
+    }
+
+    // Paso 2: dentro de la lista, ubicar el enlace del curso solicitado.
+    $course_title = get_the_title( $course_id );
+    $candidates = tcp_pdf_extract_links( $list_html, 'certificat' );
+    if ( empty( $candidates ) ) {
+        $candidates = tcp_pdf_extract_links( $list_html, null );
+    }
+
+    $best = null;
+    foreach ( $candidates as $link ) {
+        if ( $course_title && $link['text'] !== '' && stripos( $link['text'], $course_title ) !== false ) {
+            $best = $link;
+            break;
+        }
+        if ( strpos( $link['href'], (string) $course_id ) !== false ) {
+            $best = $link;
+            break;
+        }
+    }
+    if ( ! $best && count( $candidates ) === 1 ) {
+        $best = $candidates[0];
+    }
+
+    if ( ! $best ) {
+        return new WP_Error(
+            'tcp_no_match',
+            'Se encontró la lista de certificados del alumno, pero no se pudo identificar cuál corresponde al curso "' . esc_html( $course_title ) . '". Es posible que este alumno no tenga certificado generado para este curso todavía.'
+        );
+    }
+
+    return tcp_pdf_resolve_url( $best['href'], $base );
+}
+
+/**
+ * Descarga el HTML real del certificado (descubriendo la URL
+ * automáticamente, o usando la URL manual de Ajustes si está configurada
+ * como método avanzado/alternativo) y recorta solo el bloque del
+ * certificado según el selector CSS.
+ */
+function tcp_pdf_fetch_certificate_html( $course_id, $user_id, $template_id = '' ) {
+    $settings = tcp_pdf_get_settings();
+
+    if ( ! empty( $settings['url_template'] ) ) {
+        // Modo avanzado: URL configurada manualmente en Ajustes.
+        $url = str_replace(
+            array( '{course_id}', '{user_id}', '{template_id}' ),
+            array( $course_id, $user_id, $template_id ),
+            $settings['url_template']
+        );
+        if ( $template_id && strpos( $settings['url_template'], '{template_id}' ) === false ) {
+            $url = add_query_arg( 'template_id', $template_id, $url );
+        }
+    } else {
+        // Modo automático (por defecto): se descubre la URL navegando el panel del alumno.
+        $url = tcp_pdf_discover_certificate_url( $user_id, $course_id );
+        if ( is_wp_error( $url ) ) return $url;
+    }
+
+    $full_html = tcp_pdf_http_get_as_user( $url, $user_id );
+    if ( is_wp_error( $full_html ) ) return $full_html;
 
     $inner_html = tcp_pdf_extract_by_selector( $full_html, $settings['css_selector'] );
     if ( ! $inner_html ) {
-        return new WP_Error( 'tcp_selector_not_found', 'No se encontró el selector CSS del certificado en la página. Ajusta el selector en Ajustes.' );
+        return new WP_Error( 'tcp_selector_not_found', 'Se encontró y abrió la página del certificado, pero no se pudo aislar su contenido con el selector CSS configurado. Ajusta el selector en Ajustes.' );
     }
 
     $base = trailingslashit( parse_url( $url, PHP_URL_SCHEME ) . '://' . parse_url( $url, PHP_URL_HOST ) );

@@ -91,11 +91,23 @@ Configura el **asunto** y el **mensaje** del correo que recibirá el alumno al u
 
 ## Changelog
 
+- **1.3.0** — La URL del certificado ya no hay que configurarla: el plugin la descubre automáticamente navegando el panel del alumno (dashboard → "Mis certificados" → certificado del curso). El campo de URL manual queda como respaldo avanzado opcional.
 - **1.2.0** — El menú de plantillas ahora se llena automáticamente con las plantillas reales del Certificate Builder (detector automático de post type en Ajustes), en vez de tener que copiar IDs a mano.
 - **1.1.0** — Selector de plantilla (predeterminada/personalizada), envío del certificado por correo al alumno, README.
 - **1.0.0** — Versión inicial: descarga de certificado en PDF por curso/alumno.
 
-## Cómo funciona el menú de plantillas (v1.2.0+)
+## Cómo funciona el descubrimiento automático de la URL (v1.3.0+)
+
+Ya no necesitas encontrar ni copiar ninguna URL. Cuando generas un certificado, el plugin:
+
+1. Abre `/dashboard/` del sitio autenticado como ese alumno (usando una cookie de sesión temporal generada en el servidor, sin necesidad de su contraseña).
+2. Busca en esa página el enlace a la sección de certificados del alumno.
+3. Dentro de esa sección, identifica cuál certificado corresponde al curso elegido (por el título del curso o por su ID en el enlace).
+4. Abre esa página final y extrae el bloque del certificado con el selector CSS configurado.
+
+Si en algún paso no logra encontrar el enlace correcto (por ejemplo, porque el addon de Certificados no está activo, o el alumno no tiene certificado para ese curso), verás un mensaje explicando exactamente en qué paso falló — no un error genérico.
+
+Si por alguna razón el detector no funciona en tu instalación, puedes seguir usando el campo **"URL manual del certificado"** en Ajustes como respaldo (opcional), tal como en versiones anteriores.
 
 TutorLMS no documenta públicamente el nombre exacto del "post type" donde el Certificate Builder guarda tus plantillas (puede variar según versión). Por eso, en vez de asumirlo, el plugin trae un **detector**:
 
